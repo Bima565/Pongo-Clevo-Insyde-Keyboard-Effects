@@ -9,13 +9,14 @@ use std::mem::size_of;
 use std::sync::Mutex;
 
 use windows::core::{w, BOOL, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CENTER, DT_LEFT, DT_NOPREFIX,
-    DT_SINGLELINE, DT_VCENTER, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    FillRect, InvalidateRect, RoundRect, SelectObject, SetBkMode, SetTextColor, UpdateWindow,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CENTER, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID,
+    TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{
@@ -26,11 +27,14 @@ use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, LoadCursorW,
-    LoadIconW, PostQuitMessage, RegisterClassExW, ShowWindow, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, IDI_APPLICATION, SW_HIDE, SW_RESTORE, SW_SHOW,
-    WINDOW_EX_STYLE, WM_APP, WM_CREATE, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_PAINT, WM_SIZE, WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, LoadCursorW, LoadIconW,
+    PostQuitMessage, RegisterClassExW, SetForegroundWindow, ShowWindow, TrackPopupMenu,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, IDC_ARROW, IDI_APPLICATION,
+    MF_SEPARATOR, MF_STRING, SW_HIDE, SW_RESTORE, SW_SHOW, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WINDOW_EX_STYLE, WM_APP, WM_CLOSE, WM_CONTEXTMENU, WM_CREATE, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
+    WNDCLASSEXW, WS_CAPTION, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
 };
 
 const WM_TRAYICON: u32 = WM_APP + 1;
@@ -163,9 +167,9 @@ fn save_settings(theme_id: &str, run_at_startup: bool) {
             let mut run_hkey = HKEY::default();
             if RegOpenKeyExW(HKEY_CURRENT_USER, REG_KEY_RUN, Some(0), KEY_WRITE, &mut run_hkey).is_ok() {
                 if run_at_startup {
-                    let path_str = exe_path.to_string_lossy();
+                    let cmd = format!("\"{}\" --autostart", exe_path.to_string_lossy());
                     let wide_path: Vec<u16> =
-                        path_str.encode_utf16().chain(std::iter::once(0)).collect();
+                        cmd.encode_utf16().chain(std::iter::once(0)).collect();
                     let _ = RegSetValueExW(
                         run_hkey,
                         APP_NAME,
@@ -557,31 +561,100 @@ unsafe extern "system" fn wnd_proc(
 
             LRESULT(0)
         }
+        // Clicking "X" hides window to tray instead of exiting!
+        WM_CLOSE => {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+            LRESULT(0)
+        }
+        // Minimizing window hides to tray!
         WM_SIZE => {
             if w_param.0 == SIZE_MINIMIZED as usize {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                return LRESULT(0);
             }
             LRESULT(0)
         }
+        // Tray icon interactions
         WM_TRAYICON => {
-            if l_param.0 as u32 == WM_LBUTTONUP {
+            let event = l_param.0 as u32;
+
+            if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
+                // Right-click: Show Context Popup Menu (Show Keyboard, Stop Lighting, Exit)
+                unsafe {
+                    let hmenu = CreatePopupMenu().unwrap_or_default();
+                    if !hmenu.is_invalid() {
+                        let _ = AppendMenuW(hmenu, MF_STRING, 1, w!("Show Keyboard"));
+                        let _ = AppendMenuW(hmenu, MF_STRING, 2, w!("Stop Lighting"));
+                        let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                        let _ = AppendMenuW(hmenu, MF_STRING, 3, w!("Exit"));
+
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        let _ = SetForegroundWindow(hwnd);
+
+                        let cmd = TrackPopupMenu(
+                            hmenu,
+                            TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                            pt.x,
+                            pt.y,
+                            Some(0),
+                            hwnd,
+                            None,
+                        );
+                        let _ = DestroyMenu(hmenu);
+
+                        match cmd.0 {
+                            1 => {
+                                // Show Keyboard
+                                let _ = ShowWindow(hwnd, SW_RESTORE);
+                                let _ = ShowWindow(hwnd, SW_SHOW);
+                                let _ = SetForegroundWindow(hwnd);
+                            }
+                            2 => {
+                                // Stop Lighting
+                                let mut state_lock = STATE.lock().unwrap();
+                                if let Some(state) = state_lock.as_mut() {
+                                    if let Some(mut runner) = state.runner.take() {
+                                        runner.stop();
+                                    }
+                                    let mut backend = KeyboardBackend::auto();
+                                    backend.set_colour(Colour::BLACK);
+                                    state.running_idx = None;
+                                }
+                                let _ = InvalidateRect(Some(hwnd), None, true);
+                            }
+                            3 => {
+                                // Exit application completely!
+                                let _ = DestroyWindow(hwnd);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            } else if event == WM_LBUTTONUP || event == WM_LBUTTONDBLCLK {
+                // Left click or double click tray icon: Restore window!
                 let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
             }
             LRESULT(0)
         }
         WM_DESTROY => {
+            // Clean up tray icon completely
             let mut nid = NOTIFYICONDATAW::default();
             nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
             nid.hWnd = hwnd;
             nid.uID = 1;
             let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
 
+            // Stop lighting thread and turn off keyboard
             let mut state_lock = STATE.lock().unwrap();
             if let Some(mut state) = state_lock.take() {
                 if let Some(mut runner) = state.runner.take() {
                     runner.stop();
                 }
+                let mut backend = KeyboardBackend::auto();
+                backend.set_colour(Colour::BLACK);
             }
 
             PostQuitMessage(0);
@@ -596,7 +669,12 @@ const SIZE_MINIMIZED: u32 = 1;
 fn main() {
     let (saved_idx, run_at_startup) = load_settings();
 
-    // Auto-start lighting immediately as soon as GUI opens!
+    // Check if started automatically on Windows boot
+    let is_autostart = env::args().any(|arg| {
+        arg == "--autostart" || arg == "-a" || arg == "--autoplay" || arg == "/autostart"
+    });
+
+    // Auto-start lighting immediately
     let theme_id = ALL_EFFECTS[saved_idx].id;
     let initial_runner = create_effect(theme_id).map(|eff| {
         let backend = KeyboardBackend::auto();
@@ -655,7 +733,15 @@ fn main() {
         );
 
         if let Ok(hwnd) = hwnd {
-            let _ = ShowWindow(hwnd, SW_SHOW);
+            if is_autostart {
+                // On boot/autostart: Stay hidden in tray!
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            } else {
+                // User opened manually: Show window!
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = UpdateWindow(hwnd);
+            }
+
             let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).into() {
                 let _ = TranslateMessage(&msg);
